@@ -370,14 +370,17 @@ const DOCTOR_PROBE = `
     'control-no-name': 8, 'placeholder-is-the-label': 8, 'dead-link': 10,
   };
   const seen = {};
+  const forms = [];
 
   const cssPath = (el) => {
     if (!el || el.nodeType !== 1) return '';
-    if (el.id) return '#' + CSS.escape(el.id);
+    // getAttribute, not .id: a form with a field named "id" answers .id with that field
+    const idOf = (n) => n.getAttribute('id') || '';
+    if (idOf(el)) return '#' + CSS.escape(idOf(el));
     const parts = [];
     let node = el;
     while (node && node.nodeType === 1 && parts.length < 6) {
-      if (node.id) { parts.unshift('#' + CSS.escape(node.id)); break; }
+      if (idOf(node)) { parts.unshift('#' + CSS.escape(idOf(node))); break; }
       let part = node.tagName.toLowerCase();
       const cls = (node.getAttribute('class') || '').trim().split(/\\s+/).filter(Boolean)[0];
       if (cls && cls.length < 32) part += '.' + CSS.escape(cls);
@@ -397,9 +400,21 @@ const DOCTOR_PROBE = `
     return html.length > max ? html.slice(0, max) + ' [...]' : html;
   };
 
-  const name = (el) => (el.getAttribute('aria-label') || el.innerText || el.value ||
+  const name = (el) => (el.getAttribute('aria-label') || el.innerText || el.textContent || el.value ||
     el.getAttribute('title') || el.getAttribute('placeholder') || '')
     .replace(/\\s+/g, ' ').trim().slice(0, 60);
+
+  /* Inside a part of the page that is closed on purpose: a collapsed menu, a popover, a closed
+     <dialog> or <details>, anything under display:none / [hidden]. Its controls show when it opens,
+     so "not on screen" says nothing about them. */
+  const inClosedPart = (el) => {
+    if (el.closest('dialog:not([open]), details:not([open]), template, [hidden], [aria-hidden="true"]')) return true;
+    for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+      const s = getComputedStyle(n);
+      if (s.display === 'none' || s.visibility === 'hidden') return true;
+    }
+    return false;
+  };
 
   const rendered = (el) => {
     const s = getComputedStyle(el);
@@ -449,6 +464,7 @@ const DOCTOR_PROBE = `
         'Put text inside it, or an aria-label that says what it does.', snippet(el), subject);
     }
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return;
+    if (!rendered(el) && inClosedPart(el)) return;
     if (!rendered(el)) {
       add('control-not-visible', 'low', sel, 'A button is in the code but not on screen',
         'It has no size or is hidden, so nobody can click it. Either it is dead markup or the CSS that should show it is broken.',
@@ -535,7 +551,7 @@ const DOCTOR_PROBE = `
           'Add a <label for="..."> next to it.', snippet(f), subject);
       }
     }
-    if (!f.name) {
+    if (!f.getAttribute('name') && f.form) {
       add('field-no-name', 'mid', sel, 'A field has no name attribute',
         'A form only sends the fields that have a name, so whatever is typed here is dropped silently on submit.',
         'Add name="..." to it.', snippet(f), subject);
@@ -582,10 +598,10 @@ const DOCTOR_PROBE = `
   /* ── forms ── */
   Array.prototype.slice.call(document.querySelectorAll('form')).forEach((f) => {
     const sel = cssPath(f);
-    if (!f.getAttribute('action') && !f.getAttribute('onsubmit')) {
-      add('form-no-action', 'mid', sel, 'A form has no action',
-        'Submitting it reloads the page and throws away everything that was typed, unless JavaScript catches it first.',
-        'Give it an action, or prevent the default in a submit handler.', snippet(f), '');
+    const method = (f.getAttribute('method') || 'get').toLowerCase();
+    // a GET form with no action reloads this page with the fields in the address: a filter, not a loss
+    if (!f.getAttribute('action') && !f.getAttribute('onsubmit') && method !== 'get' && method !== 'dialog') {
+      forms.push({ selector: sel, chain: chain(f), html: snippet(f) });
     }
     const action = f.getAttribute('action') || '';
     if (location.protocol === 'https:' && /^http:/i.test(action)) {
@@ -614,7 +630,7 @@ const DOCTOR_PROBE = `
     links.push({ href: url.href, text: name(a) || '(no text)' });
   });
 
-  return { findings, candidates, links: links.slice(0, 60) };
+  return { findings, candidates, forms: forms.slice(0, 20), links: links.slice(0, 60) };
 })()
 `;
 
@@ -884,9 +900,10 @@ class Session {
    * wired up with nothing on it.
    */
   async listenersFor(selector) {
-    const handle = await this.cdp.send('Runtime.evaluate', {
-      expression: `document.querySelector(${JSON.stringify(selector)})`,
-    }, this.current.sessionId);
+    // '::document' and '::window' ask about the page's root objects, where delegating scripts listen
+    const expression = selector === '::document' ? 'document' : selector === '::window' ? 'window'
+      : `document.querySelector(${JSON.stringify(selector)})`;
+    const handle = await this.cdp.send('Runtime.evaluate', { expression }, this.current.sessionId);
     const objectId = handle.result && handle.result.objectId;
     if (!objectId) return null;
     try {
@@ -1172,11 +1189,15 @@ async function probeLinks(hrefs, cap) {
           method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(LINK_TIMEOUT),
         });
         // Plenty of servers answer HEAD with 405, and a few with 403. Neither
-        // means the page is broken, so fall back to asking for the body.
-        if (res.status === 405 || res.status === 501 || res.status === 403) {
+        // means the page is broken, so fall back to asking for the body. 401 too:
+        // apps that send a signed-out GET to their sign-in page often refuse a
+        // signed-out HEAD outright (the probe asks without the page's cookies, on
+        // purpose: a signed-in request could run a link's side effects).
+        if (res.status === 405 || res.status === 501 || res.status === 403 || res.status === 401) {
           res = await fetch(href, {
             method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(LINK_TIMEOUT),
           });
+          if (res.body) res.body.cancel().catch(() => {});
         }
         out.push({ href, status: res.status });
       } catch (err) {
@@ -1265,6 +1286,16 @@ async function runDoctor(session, flags) {
       const types = await session.listenersFor(selector).catch(() => null);
       if (types && types.length) { found = types; break; }
     }
+    /* Delegation at the very top: many scripts (and every "one listener for the whole page" pattern)
+       listen on document or window and dispatch by target. Only click-like listeners count there,
+       since a page always has some other listener on document. */
+    if (!found) {
+      for (const root of ['::document', '::window']) {
+        const types = await session.listenersFor(root).catch(() => null);
+        const clicky = (types || []).filter((t) => /^(click|mousedown|mouseup|pointerdown|pointerup|touchstart|touchend)$/.test(t));
+        if (clicky.length) { found = clicky; break; }
+      }
+    }
     if (found) { wired += 1; continue; }
     dead.push(candidate);
     findings.push({
@@ -1325,6 +1356,22 @@ async function runDoctor(session, flags) {
       notes.push(`${skipped.length} left alone because they look destructive: ${skipped.map((c) => c.text).join(', ')}`);
     }
     extra.push(notes.join('\n'));
+  }
+
+  /* A POST form with no action: fine when a script on the form handles its submit, a lost form otherwise. */
+  for (const form of (Array.isArray(probe.forms) ? probe.forms : [])) {
+    let handled = false;
+    for (const selector of form.chain) {
+      const types = await session.listenersFor(selector).catch(() => null);
+      if (types && types.indexOf('submit') !== -1) { handled = true; break; }
+    }
+    if (handled) continue;
+    findings.push({
+      kind: 'form-no-action', severity: 'mid', selector: form.selector, title: 'A form has no action',
+      where: form.selector,
+      detail: 'It posts, has no action, and no script on it handles its submit, so submitting it posts back to this page, which may not expect it.',
+      fix: 'Give it an action, or handle its submit in a script.', html: form.html,
+    });
   }
 
   /* Ask the server about its own links. */
